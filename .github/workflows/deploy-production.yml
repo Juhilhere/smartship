@@ -28,7 +28,7 @@ jobs:
         run: npm run build
 
       - name: Verify business verification meta tag
-        run: grep -q 'vc6Ty0MrBNvUajA8cHRkmejMTYTKvpXzrE0Vrt2STFE' dist/index.html
+        run: grep -q 'Sw7URyC6tTbYMvrYV1W4E7zJ61vVjN-j5GaVSlUB5Ow' dist/index.html
 
       - name: Publish dist to production branch
         run: |
