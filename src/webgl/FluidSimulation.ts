@@ -1,11 +1,13 @@
 import {
   bindTextureUnit,
   createHalfFloatTarget,
-  createShaderProgram,
   drawFullscreenQuad,
   GLContext,
+  ParallelCompileExt,
+  PendingShaderProgram,
   RenderTarget,
   ShaderProgram,
+  startShaderProgram,
 } from './glRuntime';
 import { FLUID_COSMOS_VS } from './shaders';
 
@@ -206,21 +208,17 @@ void main() {
 `;
 
 /**
- * Lightweight native WebGL2 Navier-Stokes Solver:
- * - 128x128 velocity/pressure grid, 256x256 dye tracer grid
- * - RK2 Midpoint Semi-Lagrangian Advection
- * - Smooth Self-Similar External Vortex Forcing
- * - Stam (1999) Implicit Jacobi Viscous Diffusion (4 iterations)
- * - Fedkiw, Stam & Jensen (2001) Vorticity Confinement
- * - 10-iteration Hodge-Helmholtz Pressure Projection (div u = 0)
+ * Ultra-lightweight native WebGL2 Navier-Stokes Solver:
+ * - 64x64 velocity/pressure grid, 128x128 dye grid (stepped at <= 30Hz)
+ * - Async shader compilation via KHR_parallel_shader_compile
  */
 export class FluidSimulation {
   public readonly supported: boolean = false;
 
   private readonly gl: GLContext;
   private readonly quadBuffer: WebGLBuffer;
-  private readonly simRes = 128;
-  private readonly dyeRes = 256;
+  private readonly simRes = 64;
+  private readonly dyeRes = 128;
 
   private readonly velocity: DoubleFBO | null = null;
   private readonly diffuseRef: RenderTarget | null = null;
@@ -229,17 +227,25 @@ export class FluidSimulation {
   private readonly divergenceTarget: RenderTarget | null = null;
   private readonly curlTarget: RenderTarget | null = null;
 
-  private readonly selfSimilarProg: ShaderProgram | null = null;
-  private readonly splatProg: ShaderProgram | null = null;
-  private readonly diffuseProg: ShaderProgram | null = null;
-  private readonly curlProg: ShaderProgram | null = null;
-  private readonly vorticityProg: ShaderProgram | null = null;
-  private readonly divProg: ShaderProgram | null = null;
-  private readonly pressureProg: ShaderProgram | null = null;
-  private readonly gradSubProg: ShaderProgram | null = null;
-  private readonly advectProg: ShaderProgram | null = null;
+  private readonly pendingProgs: PendingShaderProgram[] = [];
+  private selfSimilarProg: ShaderProgram | null = null;
+  private splatProg: ShaderProgram | null = null;
+  private diffuseProg: ShaderProgram | null = null;
+  private curlProg: ShaderProgram | null = null;
+  private vorticityProg: ShaderProgram | null = null;
+  private divProg: ShaderProgram | null = null;
+  private pressureProg: ShaderProgram | null = null;
+  private gradSubProg: ShaderProgram | null = null;
+  private advectProg: ShaderProgram | null = null;
+  private programsReady = false;
+  private accumDt = 0;
 
-  constructor(gl: GLContext, isWebGL2: boolean, quadBuffer: WebGLBuffer) {
+  constructor(
+    gl: GLContext,
+    isWebGL2: boolean,
+    quadBuffer: WebGLBuffer,
+    parallelExt: ParallelCompileExt | null
+  ) {
     this.gl = gl;
     this.quadBuffer = quadBuffer;
 
@@ -274,63 +280,81 @@ export class FluidSimulation {
     this.divergenceTarget = div;
     this.curlTarget = curl;
 
-    this.selfSimilarProg = createShaderProgram(gl2, FLUID_COSMOS_VS, SELF_SIMILAR_FORCE_FS, [
-      'uTarget',
-      'uAspect',
-      'uCenter',
-      'uTime',
-      'uStrength',
-      'uMaxMag',
-    ]);
-    this.splatProg = createShaderProgram(gl2, FLUID_COSMOS_VS, SPLAT_FS, [
-      'uTarget',
-      'uAspect',
-      'uPoint',
-      'uValue',
-      'uRadius',
-      'uMaxMag',
-    ]);
-    this.diffuseProg = createShaderProgram(gl2, FLUID_COSMOS_VS, DIFFUSE_FS, [
-      'uSource',
-      'uIter',
-      'uTexelSize',
-      'uAlpha',
-    ]);
-    this.curlProg = createShaderProgram(gl2, FLUID_COSMOS_VS, CURL_FS, [
-      'uVelocity',
-      'uTexelSize',
-    ]);
-    this.vorticityProg = createShaderProgram(gl2, FLUID_COSMOS_VS, VORTICITY_FS, [
-      'uVelocity',
-      'uCurl',
-      'uTexelSize',
-      'uCurlStrength',
-      'uDt',
-    ]);
-    this.divProg = createShaderProgram(gl2, FLUID_COSMOS_VS, DIVERGENCE_FS, [
-      'uVelocity',
-      'uTexelSize',
-    ]);
-    this.pressureProg = createShaderProgram(gl2, FLUID_COSMOS_VS, PRESSURE_FS, [
-      'uPressure',
-      'uDivergence',
-      'uTexelSize',
-    ]);
-    this.gradSubProg = createShaderProgram(gl2, FLUID_COSMOS_VS, GRADIENT_SUBTRACT_FS, [
-      'uPressure',
-      'uVelocity',
-      'uTexelSize',
-    ]);
-    this.advectProg = createShaderProgram(gl2, FLUID_COSMOS_VS, ADVECT_FS, [
-      'uVelocity',
-      'uSource',
-      'uTexelSize',
-      'uDt',
-      'uDissipation',
-      'uSoftClamp',
-    ]);
+    this.pendingProgs.push(
+      startShaderProgram(gl2, FLUID_COSMOS_VS, SELF_SIMILAR_FORCE_FS, [
+        'uTarget',
+        'uAspect',
+        'uCenter',
+        'uTime',
+        'uStrength',
+        'uMaxMag',
+      ], parallelExt),
+      startShaderProgram(gl2, FLUID_COSMOS_VS, SPLAT_FS, [
+        'uTarget',
+        'uAspect',
+        'uPoint',
+        'uValue',
+        'uRadius',
+        'uMaxMag',
+      ], parallelExt),
+      startShaderProgram(gl2, FLUID_COSMOS_VS, DIFFUSE_FS, [
+        'uSource',
+        'uIter',
+        'uTexelSize',
+        'uAlpha',
+      ], parallelExt),
+      startShaderProgram(gl2, FLUID_COSMOS_VS, CURL_FS, ['uVelocity', 'uTexelSize'], parallelExt),
+      startShaderProgram(gl2, FLUID_COSMOS_VS, VORTICITY_FS, [
+        'uVelocity',
+        'uCurl',
+        'uTexelSize',
+        'uCurlStrength',
+        'uDt',
+      ], parallelExt),
+      startShaderProgram(gl2, FLUID_COSMOS_VS, DIVERGENCE_FS, ['uVelocity', 'uTexelSize'], parallelExt),
+      startShaderProgram(gl2, FLUID_COSMOS_VS, PRESSURE_FS, [
+        'uPressure',
+        'uDivergence',
+        'uTexelSize',
+      ], parallelExt),
+      startShaderProgram(gl2, FLUID_COSMOS_VS, GRADIENT_SUBTRACT_FS, [
+        'uPressure',
+        'uVelocity',
+        'uTexelSize',
+      ], parallelExt),
+      startShaderProgram(gl2, FLUID_COSMOS_VS, ADVECT_FS, [
+        'uVelocity',
+        'uSource',
+        'uTexelSize',
+        'uDt',
+        'uDissipation',
+        'uSoftClamp',
+      ], parallelExt)
+    );
 
     this.supported = true;
+  }
+
+  public pollReady(): boolean {
+    if (!this.supported) return true;
+    if (this.programsReady) return true;
+    const ready: ShaderProgram[] = [];
+    for (let i = 0; i < this.pendingProgs.length; i++) {
+      const p = this.pendingProgs[i].pollReady();
+      if (!p) return false;
+      ready.push(p);
+    }
+    this.selfSimilarProg = ready[0];
+    this.splatProg = ready[1];
+    this.diffuseProg = ready[2];
+    this.curlProg = ready[3];
+    this.vorticityProg = ready[4];
+    this.divProg = ready[5];
+    this.pressureProg = ready[6];
+    this.gradSubProg = ready[7];
+    this.advectProg = ready[8];
+    this.programsReady = true;
+    return true;
   }
 
   private createDoubleFBO(
@@ -380,7 +404,9 @@ export class FluidSimulation {
     dyeB: number,
     radius = 0.0045
   ): void {
-    if (!this.supported || !this.velocity || !this.density || !this.splatProg) return;
+    if (!this.supported || !this.programsReady || !this.velocity || !this.density || !this.splatProg) {
+      return;
+    }
     const gl = this.gl;
     const u = this.splatProg.uniforms;
 
@@ -404,8 +430,14 @@ export class FluidSimulation {
   }
 
   public step(dt: number, elapsed: number, aspect: number): void {
+    if (!this.supported || !this.programsReady) return;
+    this.accumDt += dt;
+    // Cap FBO advection to ~30Hz to keep GPU work light
+    if (this.accumDt < 0.031) return;
+    const simStep = Math.min(this.accumDt, 0.04);
+    this.accumDt = 0;
+
     if (
-      !this.supported ||
       !this.velocity ||
       !this.diffuseRef ||
       !this.density ||
@@ -426,11 +458,9 @@ export class FluidSimulation {
     }
 
     const gl = this.gl;
-    const simStep = Math.min(dt, 0.02);
     const invSim = 1 / this.simRes;
     const invDye = 1 / this.dyeRes;
 
-    // 1. External self-similar oscillatory vortex forcing
     gl.useProgram(this.selfSimilarProg.program);
     bindTextureUnit(gl, 0, this.velocity.read.texture, this.selfSimilarProg.uniforms.uTarget);
     gl.uniform1f(this.selfSimilarProg.uniforms.uAspect, aspect);
@@ -441,7 +471,6 @@ export class FluidSimulation {
     this.blit(this.velocity.write);
     this.velocity.swap();
 
-    // Dual-phase tracer injection along forced shear annulus
     for (let k = 0; k < 2; k++) {
       const a = elapsed * (0.52 + k * 0.24) + k * Math.PI;
       const rx = 0.5 + Math.cos(a) * (0.28 / Math.max(aspect, 1));
@@ -459,7 +488,6 @@ export class FluidSimulation {
       );
     }
 
-    // 2. Vorticity confinement
     gl.useProgram(this.curlProg.program);
     bindTextureUnit(gl, 0, this.velocity.read.texture, this.curlProg.uniforms.uVelocity);
     gl.uniform2f(this.curlProg.uniforms.uTexelSize, invSim, invSim);
@@ -474,7 +502,6 @@ export class FluidSimulation {
     this.blit(this.velocity.write);
     this.velocity.swap();
 
-    // 3. Implicit viscous diffusion (4 Jacobi iterations)
     gl.useProgram(this.splatProg.program);
     bindTextureUnit(gl, 0, this.velocity.read.texture, this.splatProg.uniforms.uTarget);
     gl.uniform1f(this.splatProg.uniforms.uAspect, aspect);
@@ -488,13 +515,12 @@ export class FluidSimulation {
     bindTextureUnit(gl, 0, this.diffuseRef.texture, this.diffuseProg.uniforms.uSource);
     gl.uniform2f(this.diffuseProg.uniforms.uTexelSize, invSim, invSim);
     gl.uniform1f(this.diffuseProg.uniforms.uAlpha, 0.085);
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 2; i++) {
       bindTextureUnit(gl, 1, this.velocity.read.texture, this.diffuseProg.uniforms.uIter);
       this.blit(this.velocity.write);
       this.velocity.swap();
     }
 
-    // 4. Hodge-Helmholtz pressure projection (10 Jacobi iterations)
     gl.useProgram(this.divProg.program);
     bindTextureUnit(gl, 0, this.velocity.read.texture, this.divProg.uniforms.uVelocity);
     gl.uniform2f(this.divProg.uniforms.uTexelSize, invSim, invSim);
@@ -503,7 +529,7 @@ export class FluidSimulation {
     gl.useProgram(this.pressureProg.program);
     bindTextureUnit(gl, 1, this.divergenceTarget.texture, this.pressureProg.uniforms.uDivergence);
     gl.uniform2f(this.pressureProg.uniforms.uTexelSize, invSim, invSim);
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < 6; i++) {
       bindTextureUnit(gl, 0, this.pressure.read.texture, this.pressureProg.uniforms.uPressure);
       this.blit(this.pressure.write);
       this.pressure.swap();
@@ -516,7 +542,6 @@ export class FluidSimulation {
     this.blit(this.velocity.write);
     this.velocity.swap();
 
-    // 5. RK2 midpoint advection
     gl.useProgram(this.advectProg.program);
     bindTextureUnit(gl, 0, this.velocity.read.texture, this.advectProg.uniforms.uVelocity);
     bindTextureUnit(gl, 1, this.velocity.read.texture, this.advectProg.uniforms.uSource);
@@ -551,14 +576,8 @@ export class FluidSimulation {
     this.pressure?.dispose();
     this.divergenceTarget?.dispose();
     this.curlTarget?.dispose();
-    this.selfSimilarProg?.dispose();
-    this.splatProg?.dispose();
-    this.diffuseProg?.dispose();
-    this.curlProg?.dispose();
-    this.vorticityProg?.dispose();
-    this.divProg?.dispose();
-    this.pressureProg?.dispose();
-    this.gradSubProg?.dispose();
-    this.advectProg?.dispose();
+    for (let i = 0; i < this.pendingProgs.length; i++) {
+      this.pendingProgs[i].dispose();
+    }
   }
 }

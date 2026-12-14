@@ -81,7 +81,7 @@ export class AccretionPINNSolver {
     this.inp = new Float64Array(this.inputDim);
 
     this.initXavierWeights();
-    this.metrics = this.trainCollocation(14, 12);
+    this.metrics = this.trainCollocation(8, 4);
     this.fieldGrid = new Float64Array(this.gridSize * this.gridSize * 4);
     this.populateFieldGrid();
   }
@@ -285,7 +285,9 @@ export class AccretionPINNSolver {
       const invOneMinusB1 = 1 / (1 - Math.pow(beta1, epochNum));
       const invOneMinusB2 = 1 / (1 - Math.pow(beta2, epochNum));
 
-      for (let i = 0; i < this.w3.length; i++) {
+      const w3Stride = (ep * 5) % this.w3.length;
+      for (let k = 0; k < 6; k++) {
+        const i = (w3Stride + k * 2) % this.w3.length;
         const orig = this.w3[i];
         this.w3[i] = orig + delta;
         const lp = this.computeLoss(xs, zs, numPts);
@@ -321,7 +323,7 @@ export class AccretionPINNSolver {
 
       // Sparse collocation stride over layer-2 weights to refine spatial MRI curl structure
       const strideStart = (ep * 17) % this.w2.length;
-      for (let k = 0; k < 6; k++) {
+      for (let k = 0; k < 3; k++) {
         const idx = (strideStart + k * 7) % this.w2.length;
         const orig = this.w2[idx];
         this.w2[idx] = orig + delta;

@@ -4,10 +4,12 @@ import {
   bindTextureUnit,
   createDataTexture2D,
   createGLContext,
-  createShaderProgram,
+  createPeriodicNoiseTexture,
   drawFullscreenQuad,
   GLContext,
+  PendingShaderProgram,
   ShaderProgram,
+  startShaderProgram,
   updateDataTexture2D,
 } from './glRuntime';
 import { FLUID_COSMOS_FS, FLUID_COSMOS_VS } from './shaders';
@@ -25,34 +27,38 @@ function clampBeta(v: number): number {
   return clamp(v, 0.02, 0.65);
 }
 
+const MAX_RENDER_PIXELS = 460_000;
+
 /**
  * Lightweight native WebGL2 Kerr-Schwarzschild & PINN-Navier-Stokes Engine:
- * - Zero Three.js overhead (~527 KB JS removed).
- * - Integrates 1,200 N-body plasma tracers via zero-allocation RK4 solving Schwarzschild geodesics,
- *   Kerr Lense-Thirring frame-dragging, and divergence-free PINN accretion vorticity.
- * - Couples GPU Navier-Stokes FBO, PINN field, and particle energy map into the 112-step raymarcher.
- * - Adaptive resolution scaling + automatic pause when backgrounded.
+ * - Non-blocking parallel shader compilation (`KHR_parallel_shader_compile`).
+ * - WebGL2 `fenceSync` 1-frame-in-flight cap so the GPU command queue can never back up or freeze Windows/DWM.
+ * - Capped pixel budget (<= 460K raymarched pixels) + dynamic GPU latency adaptive scaling.
+ * - 600 zero-allocation RK4 particles baked into a 64x64 texture + auto-pause when tab hidden.
  */
 export class SmartShipEngine {
   private readonly container: HTMLElement;
   private readonly canvas: HTMLCanvasElement;
   private readonly gl: GLContext;
+  private readonly gl2: WebGL2RenderingContext | null;
   private readonly quadBuffer: WebGLBuffer;
-  private readonly cosmosProg: ShaderProgram;
+  private readonly cosmosPending: PendingShaderProgram;
+  private cosmosProg: ShaderProgram | null = null;
   private readonly fluidSim: FluidSimulation;
   private readonly pinnSolver: AccretionPINNSolver;
   private readonly pinnTex: WebGLTexture;
+  private readonly noiseTex: WebGLTexture;
   private readonly fallbackTex: WebGLTexture;
 
-  private readonly mapSize = 128;
+  private readonly mapSize = 64;
   private readonly mapExtent = 6.5;
   private readonly particleFloatAccum: Float32Array;
   private readonly particleMapData: Uint8Array;
   private readonly particleMapTex: WebGLTexture;
 
   private readonly rs = 0.64;
-  private readonly iscoRatio = 2.16; // Kerr prograde ISCO at a_* = 0.48
-  private readonly horizonFactor = 0.938; // Kerr outer horizon r_+ / r_s
+  private readonly iscoRatio = 2.16;
+  private readonly horizonFactor = 0.938;
   private readonly kerrSpin = 0.48;
   private readonly gm = 1.72;
   private readonly incRad = (76 * Math.PI) / 180;
@@ -64,7 +70,7 @@ export class SmartShipEngine {
   private readonly spinAxisY: number;
   private readonly spinAxisZ: number;
 
-  private readonly particleCount = 1200;
+  private readonly particleCount = 600;
   private readonly simPos: Float32Array;
   private readonly simVel: Float32Array;
   private readonly pinnScratch = new Float64Array(2);
@@ -91,13 +97,15 @@ export class SmartShipEngine {
   private dragPitch = 0;
   private pulse = 0;
 
-  // Cached camera & viewport state (avoids layout reads on pointermove)
   private viewWidth = 1;
   private viewHeight = 1;
   private renderWidth = 1;
   private renderHeight = 1;
   private adaptiveScale = 1.0;
-  private emaFrameMs = 16.6;
+  private pendingFence: WebGLSync | null = null;
+  private gpuSubmitTime = 0;
+  private gpuBusyCount = 0;
+
   private camPosX = 0;
   private camPosY = 1.8;
   private camPosZ = 8.2;
@@ -116,17 +124,20 @@ export class SmartShipEngine {
   private readonly resizeObserver: ResizeObserver;
   private readonly onScrollUpdate?: (progress: number, tidalStretch: number) => void;
   private readonly onReady?: () => void;
+  private readonly onError?: () => void;
 
   constructor(
     container: HTMLElement,
     initialConfig: EngineConfig,
     onScrollUpdate?: (progress: number, tidalStretch: number) => void,
-    onReady?: () => void
+    onReady?: () => void,
+    onError?: () => void
   ) {
     this.container = container;
     this.config = { ...initialConfig };
     this.onScrollUpdate = onScrollUpdate;
     this.onReady = onReady;
+    this.onError = onError;
 
     this.diskAlpha = 1.5708 - this.incRad;
     this.dCos = Math.cos(this.diskAlpha);
@@ -142,17 +153,19 @@ export class SmartShipEngine {
     this.canvas.style.display = 'block';
     container.appendChild(this.canvas);
 
-    const { gl, isWebGL2, quadBuffer } = createGLContext(this.canvas);
+    const { gl, isWebGL2, quadBuffer, parallelExt } = createGLContext(this.canvas);
     this.gl = gl;
+    this.gl2 = isWebGL2 ? (gl as WebGL2RenderingContext) : null;
     this.quadBuffer = quadBuffer;
 
-    // 1. Train divergence-free PINN & upload RGBA8 field texture
+    // 1. Train divergence-free PINN & upload RGBA8 field + tileable noise textures
     const rIsco = this.rs * this.iscoRatio;
     this.pinnSolver = new AccretionPINNSolver(this.rs, rIsco, 6.2, this.gm);
     const pinnData = this.pinnSolver.bakeFieldData();
     this.pinnTex = createDataTexture2D(gl, pinnData.width, pinnData.height, pinnData.data);
+    this.noiseTex = createPeriodicNoiseTexture(gl, 128);
 
-    // 2. Allocate 128x128 live equatorial particle accumulation texture
+    // 2. Allocate 64x64 live equatorial particle accumulation texture
     this.particleFloatAccum = new Float32Array(this.mapSize * this.mapSize * 2);
     this.particleMapData = new Uint8Array(this.mapSize * this.mapSize * 4);
     for (let i = 3; i < this.particleMapData.length; i += 4) {
@@ -166,30 +179,37 @@ export class SmartShipEngine {
     );
     this.fallbackTex = createDataTexture2D(gl, 1, 1, new Uint8Array([0, 0, 0, 255]));
 
-    // 3. Lightweight GPU Navier-Stokes FBO solver
-    this.fluidSim = new FluidSimulation(gl, isWebGL2, quadBuffer);
+    // 3. Lightweight GPU Navier-Stokes FBO solver (async shader compile)
+    this.fluidSim = new FluidSimulation(gl, isWebGL2, quadBuffer, parallelExt);
 
-    // 4. Main Kerr-Schwarzschild Relativistic Raymarcher program
-    this.cosmosProg = createShaderProgram(gl, FLUID_COSMOS_VS, FLUID_COSMOS_FS, [
-      'uResolution',
-      'uTime',
-      'uCamPos',
-      'uCamTarget',
-      'uCamUp',
-      'uFocalLen',
-      'uInclinationRad',
-      'uIscoRatio',
-      'uHorizonFactor',
-      'uKerrSpin',
-      'uFluidDye',
-      'uFluidVel',
-      'uPinnField',
-      'uParticleMap',
-      'uHasFluidFBO',
-      'uPulse',
-    ]);
+    // 4. Main Kerr-Schwarzschild raymarcher (async shader compile)
+    this.cosmosPending = startShaderProgram(
+      gl,
+      FLUID_COSMOS_VS,
+      FLUID_COSMOS_FS,
+      [
+        'uResolution',
+        'uTime',
+        'uCamPos',
+        'uCamTarget',
+        'uCamUp',
+        'uFocalLen',
+        'uInclinationRad',
+        'uIscoRatio',
+        'uHorizonFactor',
+        'uKerrSpin',
+        'uFluidDye',
+        'uFluidVel',
+        'uPinnField',
+        'uParticleMap',
+        'uNoiseTex',
+        'uHasFluidFBO',
+        'uPulse',
+      ],
+      parallelExt
+    );
 
-    // 5. Initialize 1,200 Relativistic N-Body Particles
+    // 5. Initialize 600 Relativistic N-Body Particles
     this.simPos = new Float32Array(this.particleCount * 3);
     this.simVel = new Float32Array(this.particleCount * 3);
     for (let i = 0; i < this.particleCount; i++) {
@@ -316,7 +336,6 @@ export class SmartShipEngine {
     this.pointerTargetNdcX = ndcX;
     this.pointerTargetNdcY = ndcY;
 
-    // Exact ray-plane intersection matching the raymarcher camera basis
     const aspect = w / h;
     let fwdX = this.camTargetX - this.camPosX;
     let fwdY = -this.camPosY;
@@ -425,10 +444,8 @@ export class SmartShipEngine {
   private updateCanvasSize(): void {
     const width = Math.max(this.container.clientWidth, 1);
     const height = Math.max(this.container.clientHeight, 1);
-    const rawDpr = window.devicePixelRatio || 1;
-    // Cap pixel density to keep full-screen raymarching lightweight on 4K/HiDPI screens
-    const baseCap = width >= 1280 ? 1.1 : 1.25;
-    const scale = Math.min(rawDpr, baseCap) * this.adaptiveScale;
+    const pixelCapScale = Math.min(1, Math.sqrt(MAX_RENDER_PIXELS / (width * height)));
+    const scale = pixelCapScale * this.adaptiveScale;
 
     this.viewWidth = width;
     this.viewHeight = height;
@@ -442,23 +459,50 @@ export class SmartShipEngine {
     if (this.disposed || document.hidden) return;
     this.rafId = requestAnimationFrame(this.animate);
 
-    const now = performance.now();
-    const rawFrameMs = now - this.lastFrameTime;
-    const dt = Math.min(rawFrameMs / 1000, 0.035);
-    this.lastFrameTime = now;
-    this.elapsed += dt;
+    // Poll async shader compilation without blocking main thread
+    if (!this.cosmosProg) {
+      try {
+        const prog = this.cosmosPending.pollReady();
+        const fluidReady = this.fluidSim.pollReady();
+        if (!prog || !fluidReady) return;
+        this.cosmosProg = prog;
+      } catch {
+        this.dispose();
+        this.onError?.();
+        return;
+      }
+    }
 
-    // Gentle adaptive resolution scaling if GPU falls behind 30fps
-    if (rawFrameMs > 0 && rawFrameMs < 200) {
-      this.emaFrameMs = lerp(this.emaFrameMs, rawFrameMs, 0.08);
-      if (this.emaFrameMs > 30 && this.adaptiveScale > 0.72) {
-        this.adaptiveScale = Math.max(0.72, this.adaptiveScale - 0.08);
+    // Backpressure guard: allow at most 1 GPU frame in flight so GPU queue never saturates Windows DWM
+    const gl2 = this.gl2;
+    if (gl2 && this.pendingFence) {
+      const status = gl2.clientWaitSync(this.pendingFence, 0, 0);
+      if (status === gl2.TIMEOUT_EXPIRED) {
+        this.gpuBusyCount++;
+        if (this.gpuBusyCount >= 2 && this.adaptiveScale > 0.65) {
+          this.adaptiveScale = Math.max(0.65, this.adaptiveScale - 0.08);
+          this.updateCanvasSize();
+        }
+        return;
+      }
+      gl2.deleteSync(this.pendingFence);
+      this.pendingFence = null;
+      this.gpuBusyCount = 0;
+
+      const gpuElapsed = performance.now() - this.gpuSubmitTime;
+      if (gpuElapsed > 24 && this.adaptiveScale > 0.65) {
+        this.adaptiveScale = Math.max(0.65, this.adaptiveScale - 0.05);
         this.updateCanvasSize();
-      } else if (this.emaFrameMs < 15 && this.adaptiveScale < 1.0) {
-        this.adaptiveScale = Math.min(1.0, this.adaptiveScale + 0.05);
+      } else if (gpuElapsed < 12 && this.adaptiveScale < 1.0) {
+        this.adaptiveScale = Math.min(1.0, this.adaptiveScale + 0.03);
         this.updateCanvasSize();
       }
     }
+
+    const now = performance.now();
+    const dt = Math.min((now - this.lastFrameTime) / 1000, 0.035);
+    this.lastFrameTime = now;
+    this.elapsed += dt;
 
     const pointerBlend = 1 - Math.exp(-dt * 5.5);
     this.pointerNdcX = lerp(this.pointerNdcX, this.pointerTargetNdcX, pointerBlend);
@@ -470,7 +514,7 @@ export class SmartShipEngine {
     const aspect = width / Math.max(this.viewHeight, 1);
     const isNarrow = width < 900;
 
-    // 1. Step Navier-Stokes Fluid FBO
+    // 1. Step Navier-Stokes Fluid FBO (internally throttled <= 30Hz)
     this.fluidSim.step(dt, this.elapsed, aspect);
 
     // 2. Relativistic Observer Orbital Inspiral in Disk Reference Frame
@@ -537,8 +581,15 @@ export class SmartShipEngine {
     bindTextureUnit(gl, 1, this.fluidSim.getVelocityTexture() ?? this.fallbackTex, u.uFluidVel);
     bindTextureUnit(gl, 2, this.pinnTex, u.uPinnField);
     bindTextureUnit(gl, 3, this.particleMapTex, u.uParticleMap);
+    bindTextureUnit(gl, 4, this.noiseTex, u.uNoiseTex);
 
     drawFullscreenQuad(gl, this.quadBuffer, null, this.renderWidth, this.renderHeight);
+
+    if (gl2) {
+      this.pendingFence = gl2.fenceSync(gl2.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      this.gpuSubmitTime = performance.now();
+      gl2.flush();
+    }
 
     if (!this.firstFrameNotified) {
       this.firstFrameNotified = true;
@@ -724,7 +775,7 @@ export class SmartShipEngine {
       const pIdx = t * 4;
       const dens = this.particleFloatAccum[fIdx];
       const kin = dens > 0.001 ? this.particleFloatAccum[fIdx + 1] / dens : 0;
-      this.particleMapData[pIdx] = Math.min(255, Math.round(dens * 120));
+      this.particleMapData[pIdx] = Math.min(255, Math.round(dens * 65));
       this.particleMapData[pIdx + 1] = Math.min(255, Math.round(kin * 255));
     }
     updateDataTexture2D(this.gl, this.particleMapTex, N, N, this.particleMapData);
@@ -740,9 +791,15 @@ export class SmartShipEngine {
     window.removeEventListener('scroll', this.handleScroll);
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
 
+    if (this.gl2 && this.pendingFence) {
+      this.gl2.deleteSync(this.pendingFence);
+      this.pendingFence = null;
+    }
+
     this.fluidSim.dispose();
-    this.cosmosProg.dispose();
+    this.cosmosPending.dispose();
     this.gl.deleteTexture(this.pinnTex);
+    this.gl.deleteTexture(this.noiseTex);
     this.gl.deleteTexture(this.particleMapTex);
     this.gl.deleteTexture(this.fallbackTex);
     this.gl.deleteBuffer(this.quadBuffer);

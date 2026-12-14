@@ -1,8 +1,17 @@
 export type GLContext = WebGL2RenderingContext | WebGLRenderingContext;
 
+export interface ParallelCompileExt {
+  COMPLETION_STATUS_KHR: number;
+}
+
 export interface ShaderProgram {
   program: WebGLProgram;
   uniforms: Record<string, WebGLUniformLocation | null>;
+  dispose: () => void;
+}
+
+export interface PendingShaderProgram {
+  pollReady: () => ShaderProgram | null;
   dispose: () => void;
 }
 
@@ -23,6 +32,7 @@ export function createGLContext(canvas: HTMLCanvasElement): {
   gl: GLContext;
   isWebGL2: boolean;
   quadBuffer: WebGLBuffer;
+  parallelExt: ParallelCompileExt | null;
 } {
   const attrs: WebGLContextAttributes = {
     alpha: false,
@@ -49,33 +59,32 @@ export function createGLContext(canvas: HTMLCanvasElement): {
   gl.disable(gl.CULL_FACE);
   gl.disable(gl.BLEND);
 
-  return { gl, isWebGL2: Boolean(gl2), quadBuffer };
+  const parallelExt = gl.getExtension('KHR_parallel_shader_compile') as ParallelCompileExt | null;
+
+  return { gl, isWebGL2: Boolean(gl2), quadBuffer, parallelExt };
 }
 
-function compileShader(gl: GLContext, type: number, source: string): WebGLShader {
+function startCompileShader(gl: GLContext, type: number, source: string): WebGLShader {
   const shader = gl.createShader(type);
   if (!shader) throw new Error('Failed to allocate WebGL shader');
   gl.shaderSource(shader, source);
   gl.compileShader(shader);
-  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-    const info = gl.getShaderInfoLog(shader) || 'Unknown shader compile error';
-    gl.deleteShader(shader);
-    throw new Error(info);
-  }
   return shader;
 }
 
 /**
- * Compiles a vertex/fragment program, binds attribute `aPosition` to location 0, and caches uniform locations.
+ * Starts compiling & linking a WebGL program without blocking the main thread when
+ * `KHR_parallel_shader_compile` is supported.
  */
-export function createShaderProgram(
+export function startShaderProgram(
   gl: GLContext,
   vertexSource: string,
   fragmentSource: string,
-  uniformNames: readonly string[]
-): ShaderProgram {
-  const vs = compileShader(gl, gl.VERTEX_SHADER, vertexSource);
-  const fs = compileShader(gl, gl.FRAGMENT_SHADER, fragmentSource);
+  uniformNames: readonly string[],
+  parallelExt: ParallelCompileExt | null
+): PendingShaderProgram {
+  const vs = startCompileShader(gl, gl.VERTEX_SHADER, vertexSource);
+  const fs = startCompileShader(gl, gl.FRAGMENT_SHADER, fragmentSource);
   const program = gl.createProgram();
   if (!program) {
     gl.deleteShader(vs);
@@ -88,24 +97,61 @@ export function createShaderProgram(
   gl.bindAttribLocation(program, 0, 'aPosition');
   gl.linkProgram(program);
 
-  gl.deleteShader(vs);
-  gl.deleteShader(fs);
+  let finalized: ShaderProgram | null = null;
+  let cleanedShaders = false;
+  let disposed = false;
 
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-    const info = gl.getProgramInfoLog(program) || 'Unknown shader link error';
-    gl.deleteProgram(program);
-    throw new Error(info);
-  }
+  const cleanupShaders = () => {
+    if (cleanedShaders) return;
+    cleanedShaders = true;
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+  };
 
-  const uniforms: Record<string, WebGLUniformLocation | null> = {};
-  for (let i = 0; i < uniformNames.length; i++) {
-    uniforms[uniformNames[i]] = gl.getUniformLocation(program, uniformNames[i]);
-  }
+  const pollReady = (): ShaderProgram | null => {
+    if (disposed) return null;
+    if (finalized) return finalized;
+
+    if (parallelExt && !gl.getProgramParameter(program, parallelExt.COMPLETION_STATUS_KHR)) {
+      return null;
+    }
+
+    const linked = gl.getProgramParameter(program, gl.LINK_STATUS);
+    if (!linked) {
+      const vsErr = !gl.getShaderParameter(vs, gl.COMPILE_STATUS) ? gl.getShaderInfoLog(vs) : '';
+      const fsErr = !gl.getShaderParameter(fs, gl.COMPILE_STATUS) ? gl.getShaderInfoLog(fs) : '';
+      const progErr = gl.getProgramInfoLog(program) || '';
+      cleanupShaders();
+      gl.deleteProgram(program);
+      throw new Error(fsErr || vsErr || progErr || 'Shader link failed');
+    }
+
+    cleanupShaders();
+    const uniforms: Record<string, WebGLUniformLocation | null> = {};
+    for (let i = 0; i < uniformNames.length; i++) {
+      uniforms[uniformNames[i]] = gl.getUniformLocation(program, uniformNames[i]);
+    }
+
+    finalized = {
+      program,
+      uniforms,
+      dispose: () => {
+        if (disposed) return;
+        disposed = true;
+        gl.deleteProgram(program);
+      },
+    };
+    return finalized;
+  };
 
   return {
-    program,
-    uniforms,
-    dispose: () => gl.deleteProgram(program),
+    pollReady,
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      cleanupShaders();
+      gl.deleteProgram(program);
+    },
   };
 }
 
@@ -163,19 +209,68 @@ export function createDataTexture2D(
   gl: GLContext,
   width: number,
   height: number,
-  data: Uint8Array
+  data: Uint8Array,
+  repeat = false
 ): WebGLTexture {
   const texture = gl.createTexture();
   if (!texture) throw new Error('Failed to allocate data texture');
 
+  const wrap = repeat ? gl.REPEAT : gl.CLAMP_TO_EDGE;
   gl.bindTexture(gl.TEXTURE_2D, texture);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
   gl.bindTexture(gl.TEXTURE_2D, null);
   return texture;
+}
+
+/**
+ * Generates a tileable multi-frequency periodic smooth noise RGBA8 texture for fast GPU fbm lookups.
+ */
+export function createPeriodicNoiseTexture(gl: GLContext, size = 128): WebGLTexture {
+  const data = new Uint8Array(size * size * 4);
+
+  const makeChannel = (period: number, seedOffset: number, channel: number) => {
+    const grid = new Float32Array(period * period);
+    for (let i = 0; i < grid.length; i++) {
+      const s = Math.sin((i + seedOffset) * 12.9898 + 78.233) * 43758.5453;
+      grid[i] = s - Math.floor(s);
+    }
+
+    for (let y = 0; y < size; y++) {
+      const gy = (y / size) * period;
+      const y0 = Math.floor(gy) % period;
+      const y1 = (y0 + 1) % period;
+      const fy = gy - Math.floor(gy);
+      const sy = fy * fy * (3 - 2 * fy);
+
+      for (let x = 0; x < size; x++) {
+        const gx = (x / size) * period;
+        const x0 = Math.floor(gx) % period;
+        const x1 = (x0 + 1) % period;
+        const fx = gx - Math.floor(gx);
+        const sx = fx * fx * (3 - 2 * fx);
+
+        const v00 = grid[y0 * period + x0];
+        const v10 = grid[y0 * period + x1];
+        const v01 = grid[y1 * period + x0];
+        const v11 = grid[y1 * period + x1];
+
+        const a = v00 + (v10 - v00) * sx;
+        const b = v01 + (v11 - v01) * sx;
+        data[(y * size + x) * 4 + channel] = Math.round((a + (b - a) * sy) * 255);
+      }
+    }
+  };
+
+  makeChannel(16, 17, 0);
+  makeChannel(32, 131, 1);
+  makeChannel(48, 293, 2);
+  for (let i = 3; i < data.length; i += 4) data[i] = 255;
+
+  return createDataTexture2D(gl, size, size, data, true);
 }
 
 export function updateDataTexture2D(

@@ -35,7 +35,13 @@ export const WebGLStage: React.FC<WebGLStageProps> = ({
           el,
           { autoOrbit: true },
           (progress, stretch) => telemetryRef.current(progress, stretch),
-          () => readyRef.current()
+          () => readyRef.current(),
+          () => {
+            if (!cancelled) {
+              setFallback(true);
+              readyRef.current();
+            }
+          }
         );
         engineRef.current = engine;
       } catch {
