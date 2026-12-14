@@ -1,33 +1,57 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { SmartShipEngine } from '../webgl/SmartShipEngine';
+import type { SmartShipEngine } from '../webgl/SmartShipEngine';
 
 interface WebGLStageProps {
   pulseSignal: number;
   onScrollTelemetry: (progress: number, tidalStretch: number) => void;
+  onReady: () => void;
 }
 
 export const WebGLStage: React.FC<WebGLStageProps> = ({
   pulseSignal,
   onScrollTelemetry,
+  onReady,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<SmartShipEngine | null>(null);
+  const telemetryRef = useRef(onScrollTelemetry);
+  const readyRef = useRef(onReady);
+  telemetryRef.current = onScrollTelemetry;
+  readyRef.current = onReady;
   const [fallback, setFallback] = useState(false);
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
 
-    try {
-      const engine = new SmartShipEngine(el, { autoOrbit: true }, onScrollTelemetry);
-      engineRef.current = engine;
-      return () => {
-        engine.dispose();
-        engineRef.current = null;
-      };
-    } catch {
-      setFallback(true);
-    }
+    let cancelled = false;
+    // Defer WebGL compilation by 1 frame so initial DOM paints without blocking
+    const rafId = requestAnimationFrame(async () => {
+      if (cancelled) return;
+      try {
+        const { SmartShipEngine: Engine } = await import('../webgl/SmartShipEngine');
+        if (cancelled) return;
+        const engine = new Engine(
+          el,
+          { autoOrbit: true },
+          (progress, stretch) => telemetryRef.current(progress, stretch),
+          () => readyRef.current()
+        );
+        engineRef.current = engine;
+      } catch {
+        if (!cancelled) {
+          setFallback(true);
+          readyRef.current();
+        }
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafId);
+      engineRef.current?.dispose();
+      engineRef.current = null;
+    };
   }, []);
 
   useEffect(() => {

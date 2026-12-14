@@ -3,6 +3,7 @@ import { OscillatorState, stepHarmonicOscillator } from '../physics/harmonicOsci
 
 /**
  * Desktop reticle driven by an exact critically damped harmonic oscillator (zeta = 1.0, omega0 = 26 rad/s).
+ * Sleeps automatically when settled so idle cursor incurs zero CPU wakeups.
  */
 export const PrecisionCursor: React.FC = () => {
   const ringRef = useRef<HTMLDivElement>(null);
@@ -24,19 +25,6 @@ export const PrecisionCursor: React.FC = () => {
     let lastTime = performance.now();
     let rafId = 0;
 
-    const onMove = (e: PointerEvent) => {
-      mx = e.clientX;
-      my = e.clientY;
-      if (dotRef.current) {
-        dotRef.current.style.transform = `translate3d(${mx}px, ${my}px, 0)`;
-      }
-      const target = e.target as HTMLElement | null;
-      setLocked(Boolean(target?.closest('a, button, [data-magnetic], input, select')));
-    };
-
-    const onDown = () => setPressed(true);
-    const onUp = () => setPressed(false);
-
     const tick = (now: number) => {
       const dt = Math.min((now - lastTime) / 1000, 0.032);
       lastTime = now;
@@ -45,18 +33,50 @@ export const PrecisionCursor: React.FC = () => {
       stateY = stepHarmonicOscillator(stateY, my, 26, 1.0, dt);
 
       if (ringRef.current) {
-        ringRef.current.style.transform = `translate3d(${stateX.value}px, ${stateY.value}px, 0)`;
+        ringRef.current.style.transform = `translate3d(${stateX.value.toFixed(1)}px, ${stateY.value.toFixed(1)}px, 0)`;
       }
-      rafId = requestAnimationFrame(tick);
+
+      const settled =
+        Math.abs(stateX.value - mx) < 0.08 &&
+        Math.abs(stateY.value - my) < 0.08 &&
+        Math.abs(stateX.velocity) < 0.25 &&
+        Math.abs(stateY.velocity) < 0.25;
+
+      if (settled) {
+        rafId = 0;
+      } else {
+        rafId = requestAnimationFrame(tick);
+      }
     };
+
+    const ensureLoop = () => {
+      if (!rafId) {
+        lastTime = performance.now();
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    const onMove = (e: PointerEvent) => {
+      mx = e.clientX;
+      my = e.clientY;
+      if (dotRef.current) {
+        dotRef.current.style.transform = `translate3d(${mx}px, ${my}px, 0)`;
+      }
+      const target = e.target as HTMLElement | null;
+      const isInteractive = Boolean(target?.closest('a, button, [data-magnetic], input, select'));
+      setLocked((prev) => (prev === isInteractive ? prev : isInteractive));
+      ensureLoop();
+    };
+
+    const onDown = () => setPressed(true);
+    const onUp = () => setPressed(false);
 
     window.addEventListener('pointermove', onMove, { passive: true });
     window.addEventListener('pointerdown', onDown, { passive: true });
     window.addEventListener('pointerup', onUp, { passive: true });
-    rafId = requestAnimationFrame(tick);
 
     return () => {
-      cancelAnimationFrame(rafId);
+      if (rafId) cancelAnimationFrame(rafId);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerdown', onDown);
       window.removeEventListener('pointerup', onUp);

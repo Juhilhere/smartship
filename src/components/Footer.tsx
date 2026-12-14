@@ -1,6 +1,9 @@
-import React, { useState } from 'react';
+import React, { Suspense, lazy, useState } from 'react';
 import { BookOpen } from 'lucide-react';
-import { ProofsModal } from './ProofsModal';
+
+const ProofsModal = lazy(() =>
+  import('./ProofsModal').then((m) => ({ default: m.ProofsModal }))
+);
 
 const ACTIVE_FORMULAS = [
   '∂u/∂t + (u·∇)u = -∇p + ν∇²u + f(x,t) [1]',
@@ -16,7 +19,7 @@ export const Footer: React.FC = () => {
 
   return (
     <>
-      <footer className="relative z-10 border-t border-[#E2E8F0]/14 bg-[#030407]/96 px-4 py-4 backdrop-blur-lg sm:px-8 lg:px-12">
+      <footer className="relative z-10 border-t border-[#E2E8F0]/14 bg-[#030407]/96 px-4 py-4 sm:px-8 lg:px-12">
         <div className="mx-auto max-w-7xl space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
             <div className="flex items-center gap-3">
@@ -68,7 +71,11 @@ export const Footer: React.FC = () => {
         </div>
       </footer>
 
-      <ProofsModal open={proofsOpen} onClose={() => setProofsOpen(false)} />
+      {proofsOpen && (
+        <Suspense fallback={null}>
+          <ProofsModal open={proofsOpen} onClose={() => setProofsOpen(false)} />
+        </Suspense>
+      )}
     </>
   );
 };

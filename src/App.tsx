@@ -8,6 +8,7 @@ import { WebGLStage } from './components/WebGLStage';
 import { evaluateOscillatorDecay } from './physics/harmonicOscillator';
 
 export function App() {
+  const [stageReady, setStageReady] = useState(false);
   const [booted, setBooted] = useState(false);
   const [pulseSignal, setPulseSignal] = useState(0);
   const [scrollState, setScrollState] = useState({ progress: 0, stretch: 1 });
@@ -28,20 +29,20 @@ export function App() {
       const elapsed = (now - start) / 1000;
 
       lines.forEach((el, idx) => {
-        const t = Math.max(0, elapsed - idx * 0.08);
-        const yPct = evaluateOscillatorDecay(t, 110, 12.5, 0.85);
+        const t = Math.max(0, elapsed - idx * 0.06);
+        const yPct = evaluateOscillatorDecay(t, 110, 16.0, 0.85);
         el.style.transform = `translate3d(0, ${yPct.toFixed(2)}%, 0)`;
       });
 
       fades.forEach((el, idx) => {
-        const t = Math.max(0, elapsed - (0.08 + idx * 0.06));
-        const offset = evaluateOscillatorDecay(t, 22, 11.0, 0.92);
+        const t = Math.max(0, elapsed - (0.05 + idx * 0.04));
+        const offset = evaluateOscillatorDecay(t, 22, 14.5, 0.92);
         const alpha = Math.max(0, Math.min(1, 1 - Math.abs(offset) / 22));
         el.style.transform = `translate3d(0, ${offset.toFixed(2)}px, 0)`;
         el.style.opacity = alpha.toFixed(3);
       });
 
-      if (elapsed < 1.35) {
+      if (elapsed < 0.85) {
         rafId = requestAnimationFrame(animate);
       } else {
         lines.forEach((el) => {
@@ -62,6 +63,14 @@ export function App() {
     setPulseSignal((prev) => prev + 1);
   }, []);
 
+  const handleStageReady = useCallback(() => {
+    setStageReady(true);
+  }, []);
+
+  const handlePreloaderComplete = useCallback(() => {
+    setBooted(true);
+  }, []);
+
   const handleScrollTelemetry = useCallback((progress: number, stretch: number) => {
     setScrollState((prev) =>
       Math.abs(prev.progress - progress) > 0.008 || Math.abs(prev.stretch - stretch) > 0.02
@@ -72,11 +81,15 @@ export function App() {
 
   return (
     <div className="relative min-h-screen bg-[#030407] text-[#F8FAFC]">
-      {!booted && <Preloader onComplete={() => setBooted(true)} />}
+      {!booted && <Preloader ready={stageReady} onComplete={handlePreloaderComplete} />}
 
       <PrecisionCursor />
 
-      <WebGLStage pulseSignal={pulseSignal} onScrollTelemetry={handleScrollTelemetry} />
+      <WebGLStage
+        pulseSignal={pulseSignal}
+        onScrollTelemetry={handleScrollTelemetry}
+        onReady={handleStageReady}
+      />
 
       <Navbar onPulse={handlePulse} />
 

@@ -1,5 +1,3 @@
-import * as THREE from 'three';
-
 /**
  * Divergence-Free Physics-Informed Neural Network (PINN) for Axisymmetric
  * Relativistic Accretion Fluid Velocity (Raissi, Perdikaris & Karniadakis, 2019):
@@ -40,16 +38,20 @@ export class AccretionPINNSolver {
   private mB3: Float64Array;
   private vB3: Float64Array;
 
-  // Reusable forward-pass scratch buffers to avoid allocations
+  // Reusable forward-pass & stencil scratch buffers to avoid allocations
   private readonly h1: Float64Array;
   private readonly h2: Float64Array;
   private readonly inp: Float64Array;
+  private tmpUx = 0;
+  private tmpUz = 0;
+  private tmpOmega = 0;
+  private tmpPsi = 0;
 
   private readonly rs: number;
   private readonly rMin: number;
   private readonly rMax: number;
   private readonly gm: number;
-  private readonly gridSize = 128;
+  private readonly gridSize = 64;
   private readonly gridExtent = 6.5;
   private readonly fieldGrid: Float64Array;
   public readonly metrics: PINNTrainingMetrics;
@@ -79,7 +81,7 @@ export class AccretionPINNSolver {
     this.inp = new Float64Array(this.inputDim);
 
     this.initXavierWeights();
-    this.metrics = this.trainCollocation(48, 36);
+    this.metrics = this.trainCollocation(14, 12);
     this.fieldGrid = new Float64Array(this.gridSize * this.gridSize * 4);
     this.populateFieldGrid();
   }
@@ -108,14 +110,16 @@ export class AccretionPINNSolver {
   /** Evaluates scalar streamfunction psi_theta(x, z) along with smooth envelope enforcing disk BC. */
   public evalPsi(x: number, z: number): number {
     const r = Math.sqrt(x * x + z * z);
-    const phi = Math.atan2(z, x);
+    const invR = r > 1e-8 ? 1 / r : 0;
+    const cosPhi = r > 1e-8 ? x * invR : 1;
+    const sinPhi = r > 1e-8 ? z * invR : 0;
     const rNorm = ((r - this.rMin) / (this.rMax - this.rMin)) * 2 - 1;
 
     this.inp[0] = rNorm;
-    this.inp[1] = Math.cos(phi);
-    this.inp[2] = Math.sin(phi);
-    this.inp[3] = Math.cos(2 * phi);
-    this.inp[4] = Math.sin(2 * phi);
+    this.inp[1] = cosPhi;
+    this.inp[2] = sinPhi;
+    this.inp[3] = cosPhi * cosPhi - sinPhi * sinPhi;
+    this.inp[4] = 2 * sinPhi * cosPhi;
 
     for (let j = 0; j < this.hiddenDim; j++) {
       let sum = this.b1[j];
@@ -143,8 +147,27 @@ export class AccretionPINNSolver {
     // Positive radial derivative psiBase gives exact Schwarzschild prograde circular equilibrium:
     //   d(psiBase)/dr = sqrt(GM / (r - 1.5 * r_s))
     const psiBase = 2.0 * Math.sqrt(this.gm * Math.max(r - 1.5 * this.rs, 0.25));
-    const envelope = Math.exp(-Math.pow(Math.max(r - this.rMax, 0) / 1.4, 2));
+    const excess = Math.max(r - this.rMax, 0) / 1.4;
+    const envelope = excess > 0 ? Math.exp(-excess * excess) : 1;
     return (psiBase + 0.08 * rawPsi) * envelope;
+  }
+
+  private evalVelocityAndVorticityInto(x: number, z: number): void {
+    const eps = 0.015;
+    const psi = this.evalPsi(x, z);
+    const psiXp = this.evalPsi(x + eps, z);
+    const psiXm = this.evalPsi(x - eps, z);
+    const psiZp = this.evalPsi(x, z + eps);
+    const psiZm = this.evalPsi(x, z - eps);
+
+    const dPsiDx = (psiXp - psiXm) / (2 * eps);
+    const dPsiDz = (psiZp - psiZm) / (2 * eps);
+
+    // Sign chosen so counterclockwise equatorial rotation matches prograde angular momentum
+    this.tmpUx = -dPsiDz;
+    this.tmpUz = dPsiDx;
+    this.tmpOmega = -(psiXp + psiXm + psiZp + psiZm - 4 * psi) / (eps * eps);
+    this.tmpPsi = psi;
   }
 
   /**
@@ -157,23 +180,13 @@ export class AccretionPINNSolver {
     omega: number;
     psi: number;
   } {
-    const eps = 0.015;
-    const psi = this.evalPsi(x, z);
-    const psiXp = this.evalPsi(x + eps, z);
-    const psiXm = this.evalPsi(x - eps, z);
-    const psiZp = this.evalPsi(x, z + eps);
-    const psiZm = this.evalPsi(x, z - eps);
-
-    const dPsiDx = (psiXp - psiXm) / (2 * eps);
-    const dPsiDz = (psiZp - psiZm) / (2 * eps);
-
-    // Sign chosen so counterclockwise equatorial rotation matches prograde angular momentum
-    const ux = -dPsiDz;
-    const uz = dPsiDx;
-    const lapPsi = (psiXp + psiXm + psiZp + psiZm - 4 * psi) / (eps * eps);
-    const omega = -lapPsi;
-
-    return { ux, uz, omega, psi };
+    this.evalVelocityAndVorticityInto(x, z);
+    return {
+      ux: this.tmpUx,
+      uz: this.tmpUz,
+      omega: this.tmpOmega,
+      psi: this.tmpPsi,
+    };
   }
 
   /**
@@ -181,40 +194,51 @@ export class AccretionPINNSolver {
    *   R_NS = (u . grad) omega - nu * laplacian(omega) - m2_spiral_forcing
    *   R_speed = |u| - v_relativistic(r)
    */
-  private computeLoss(collocationPts: Array<[number, number]>): number {
+  private computeLoss(xs: Float64Array, zs: Float64Array, count: number): number {
     const eps = 0.03;
+    const invTwoEps = 1 / (2 * eps);
+    const invEpsSq = 1 / (eps * eps);
     const nu = 0.008;
     let totalLoss = 0;
 
-    for (let i = 0; i < collocationPts.length; i++) {
-      const [x, z] = collocationPts[i];
+    for (let i = 0; i < count; i++) {
+      const x = xs[i];
+      const z = zs[i];
       const r = Math.sqrt(x * x + z * z);
       const phi = Math.atan2(z, x);
 
-      const c = this.evalVelocityAndVorticity(x, z);
-      const px = this.evalVelocityAndVorticity(x + eps, z);
-      const mx = this.evalVelocityAndVorticity(x - eps, z);
-      const pz = this.evalVelocityAndVorticity(x, z + eps);
-      const mz = this.evalVelocityAndVorticity(x, z - eps);
+      this.evalVelocityAndVorticityInto(x, z);
+      const cUx = this.tmpUx;
+      const cUz = this.tmpUz;
+      const cOm = this.tmpOmega;
 
-      const dOmDx = (px.omega - mx.omega) / (2 * eps);
-      const dOmDz = (pz.omega - mz.omega) / (2 * eps);
-      const lapOm = (px.omega + mx.omega + pz.omega + mz.omega - 4 * c.omega) / (eps * eps);
+      this.evalVelocityAndVorticityInto(x + eps, z);
+      const omPx = this.tmpOmega;
+      this.evalVelocityAndVorticityInto(x - eps, z);
+      const omMx = this.tmpOmega;
+      this.evalVelocityAndVorticityInto(x, z + eps);
+      const omPz = this.tmpOmega;
+      this.evalVelocityAndVorticityInto(x, z - eps);
+      const omMz = this.tmpOmega;
+
+      const dOmDx = (omPx - omMx) * invTwoEps;
+      const dOmDz = (omPz - omMz) * invTwoEps;
+      const lapOm = (omPx + omMx + omPz + omMz - 4 * cOm) * invEpsSq;
 
       // Smooth MRI magnetorotational m=2 spiral forcing
       const forcing = 0.04 * Math.sin(2 * phi - 3.2 * Math.log(Math.max(r, 0.5)));
-      const pdeResidual = c.ux * dOmDx + c.uz * dOmDz - nu * lapOm - forcing;
+      const pdeResidual = cUx * dOmDx + cUz * dOmDz - nu * lapOm - forcing;
 
       // Target relativistic speed profile from exact Schwarzschild timelike circular orbit balance:
       //   -(GM/r^2) - (1.5*r_s*v^2/r^2) = -v^2/r  =>  v_circ = sqrt(GM / (r - 1.5*r_s))
-      const speed = Math.hypot(c.ux, c.uz);
+      const speed = Math.hypot(cUx, cUz);
       const targetSpeed = Math.sqrt(this.gm / Math.max(r - 1.5 * this.rs, 0.25));
       const speedResidual = speed - targetSpeed;
 
       totalLoss += 0.22 * pdeResidual * pdeResidual + speedResidual * speedResidual;
     }
 
-    return totalLoss / collocationPts.length;
+    return totalLoss / count;
   }
 
   /**
@@ -222,20 +246,23 @@ export class AccretionPINNSolver {
    * Executes in < 8ms at engine init for real-time physics calibration.
    */
   private trainCollocation(numPts: number, epochs: number): PINNTrainingMetrics {
-    const pts: Array<[number, number]> = [];
+    const xs = new Float64Array(numPts);
+    const zs = new Float64Array(numPts);
     for (let i = 0; i < numPts; i++) {
       const u = (i + 0.5) / numPts;
       const r = this.rMin + 0.15 + u * (this.rMax - this.rMin - 0.35);
       const phi = i * 2.3999632297; // Golden-angle spiral collocation sampling
-      pts.push([Math.cos(phi) * r, Math.sin(phi) * r]);
+      xs[i] = Math.cos(phi) * r;
+      zs[i] = Math.sin(phi) * r;
     }
 
-    const initialLoss = this.computeLoss(pts);
+    const initialLoss = this.computeLoss(xs, zs, numPts);
     const lr = 0.015;
     const beta1 = 0.9;
     const beta2 = 0.999;
     const epsAdam = 1e-8;
     const delta = 1e-3;
+    const invTwoDelta = 1 / (2 * delta);
 
     const updateParam = (
       arr: Float64Array,
@@ -243,54 +270,78 @@ export class AccretionPINNSolver {
       v: Float64Array,
       idx: number,
       grad: number,
-      epochNum: number
+      invOneMinusB1: number,
+      invOneMinusB2: number
     ) => {
       m[idx] = beta1 * m[idx] + (1 - beta1) * grad;
       v[idx] = beta2 * v[idx] + (1 - beta2) * grad * grad;
-      const mHat = m[idx] / (1 - Math.pow(beta1, epochNum));
-      const vHat = v[idx] / (1 - Math.pow(beta2, epochNum));
+      const mHat = m[idx] * invOneMinusB1;
+      const vHat = v[idx] * invOneMinusB2;
       arr[idx] -= (lr * mHat) / (Math.sqrt(vHat) + epsAdam);
     };
 
     for (let ep = 0; ep < epochs; ep++) {
       const epochNum = ep + 1;
-      // Optimize final layer w3 and selected w2 weights via central-difference gradients on collocation loss
+      const invOneMinusB1 = 1 / (1 - Math.pow(beta1, epochNum));
+      const invOneMinusB2 = 1 / (1 - Math.pow(beta2, epochNum));
+
       for (let i = 0; i < this.w3.length; i++) {
         const orig = this.w3[i];
         this.w3[i] = orig + delta;
-        const lp = this.computeLoss(pts);
+        const lp = this.computeLoss(xs, zs, numPts);
         this.w3[i] = orig - delta;
-        const lm = this.computeLoss(pts);
+        const lm = this.computeLoss(xs, zs, numPts);
         this.w3[i] = orig;
-        const grad = (lp - lm) / (2 * delta);
-        updateParam(this.w3, this.mW3, this.vW3, i, grad, epochNum);
+        updateParam(
+          this.w3,
+          this.mW3,
+          this.vW3,
+          i,
+          (lp - lm) * invTwoDelta,
+          invOneMinusB1,
+          invOneMinusB2
+        );
       }
 
-      // Bias b3 update
       const origB3 = this.b3[0];
       this.b3[0] = origB3 + delta;
-      const lpB3 = this.computeLoss(pts);
+      const lpB3 = this.computeLoss(xs, zs, numPts);
       this.b3[0] = origB3 - delta;
-      const lmB3 = this.computeLoss(pts);
+      const lmB3 = this.computeLoss(xs, zs, numPts);
       this.b3[0] = origB3;
-      updateParam(this.b3, this.mB3, this.vB3, 0, (lpB3 - lmB3) / (2 * delta), epochNum);
+      updateParam(
+        this.b3,
+        this.mB3,
+        this.vB3,
+        0,
+        (lpB3 - lmB3) * invTwoDelta,
+        invOneMinusB1,
+        invOneMinusB2
+      );
 
       // Sparse collocation stride over layer-2 weights to refine spatial MRI curl structure
       const strideStart = (ep * 17) % this.w2.length;
-      for (let k = 0; k < 16; k++) {
+      for (let k = 0; k < 6; k++) {
         const idx = (strideStart + k * 7) % this.w2.length;
         const orig = this.w2[idx];
         this.w2[idx] = orig + delta;
-        const lp = this.computeLoss(pts);
+        const lp = this.computeLoss(xs, zs, numPts);
         this.w2[idx] = orig - delta;
-        const lm = this.computeLoss(pts);
+        const lm = this.computeLoss(xs, zs, numPts);
         this.w2[idx] = orig;
-        const grad = (lp - lm) / (2 * delta);
-        updateParam(this.w2, this.mW2, this.vW2, idx, grad, epochNum);
+        updateParam(
+          this.w2,
+          this.mW2,
+          this.vW2,
+          idx,
+          (lp - lm) * invTwoDelta,
+          invOneMinusB1,
+          invOneMinusB2
+        );
       }
     }
 
-    const finalLoss = this.computeLoss(pts);
+    const finalLoss = this.computeLoss(xs, zs, numPts);
     return { epochs, initialLoss, finalLoss };
   }
 
@@ -301,20 +352,21 @@ export class AccretionPINNSolver {
       const z = ((y / (N - 1)) * 2 - 1) * ext;
       for (let x = 0; x < N; x++) {
         const wx = ((x / (N - 1)) * 2 - 1) * ext;
-        const { ux, uz, omega, psi } = this.evalVelocityAndVorticity(wx, z);
+        this.evalVelocityAndVorticityInto(wx, z);
         const idx = (y * N + x) * 4;
-        this.fieldGrid[idx] = ux;
-        this.fieldGrid[idx + 1] = uz;
-        this.fieldGrid[idx + 2] = omega;
-        this.fieldGrid[idx + 3] = psi;
+        this.fieldGrid[idx] = this.tmpUx;
+        this.fieldGrid[idx + 1] = this.tmpUz;
+        this.fieldGrid[idx + 2] = this.tmpOmega;
+        this.fieldGrid[idx + 3] = this.tmpPsi;
       }
     }
   }
 
   /**
-   * Fast O(1) bilinear lookup into the trained PINN velocity field (ux, uz) at equatorial disk (x, z).
+   * Fast O(1) bilinear lookup into the trained PINN velocity field (ux, uz) at equatorial disk (x, z),
+   * writing directly into a caller-owned 2-element scratch buffer to avoid allocations.
    */
-  public sampleVelocity(x: number, z: number): [number, number] {
+  public sampleVelocityInto(x: number, z: number, out: Float64Array, outOffset = 0): void {
     const N = this.gridSize;
     const ext = this.gridExtent;
     const u = Math.max(0, Math.min(1, x / (2 * ext) + 0.5)) * (N - 1);
@@ -330,22 +382,20 @@ export class AccretionPINNSolver {
     const i01 = ((iy0 + 1) * N + ix0) * 4;
     const i11 = ((iy0 + 1) * N + ix0 + 1) * 4;
 
-    const ux =
+    out[outOffset] =
       (this.fieldGrid[i00] * (1 - fx) + this.fieldGrid[i10] * fx) * (1 - fy) +
       (this.fieldGrid[i01] * (1 - fx) + this.fieldGrid[i11] * fx) * fy;
-    const uz =
+    out[outOffset + 1] =
       (this.fieldGrid[i00 + 1] * (1 - fx) + this.fieldGrid[i10 + 1] * fx) * (1 - fy) +
       (this.fieldGrid[i01 + 1] * (1 - fx) + this.fieldGrid[i11 + 1] * fx) * fy;
-
-    return [ux, uz];
   }
 
   /**
-   * Bakes the trained divergence-free PINN velocity & vorticity field into a hardware-filtered
-   * RGBA8 DataTexture spanning [-extent, +extent] on the equatorial accretion plane.
+   * Bakes the trained divergence-free PINN velocity & vorticity field into an RGBA8 buffer
+   * spanning [-extent, +extent] on the equatorial accretion plane.
    * Decodes linearly in GLSL via (tex.rgb * 2.0 - 1.0) * vec3(4.0, 4.0, 10.0).
    */
-  public bakeFieldTexture(): THREE.DataTexture {
+  public bakeFieldData(): { data: Uint8Array; width: number; height: number } {
     const N = this.gridSize;
     const data = new Uint8Array(N * N * 4);
     const encode = (val: number, maxAbs: number): number => {
@@ -361,12 +411,6 @@ export class AccretionPINNSolver {
       data[idx + 3] = encode(this.fieldGrid[idx + 3], 8.0);
     }
 
-    const tex = new THREE.DataTexture(data, N, N, THREE.RGBAFormat, THREE.UnsignedByteType);
-    tex.minFilter = THREE.LinearFilter;
-    tex.magFilter = THREE.LinearFilter;
-    tex.wrapS = THREE.ClampToEdgeWrapping;
-    tex.wrapT = THREE.ClampToEdgeWrapping;
-    tex.needsUpdate = true;
-    return tex;
+    return { data, width: N, height: N };
   }
 }
