@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Footer } from './components/Footer';
-import { HeroSection } from './components/HeroSection';
+import { HeroSection, ScrollTelemetryCallback } from './components/HeroSection';
 import { Navbar } from './components/Navbar';
 import { PrecisionCursor } from './components/PrecisionCursor';
 import { Preloader } from './components/Preloader';
@@ -11,8 +11,8 @@ export function App() {
   const [stageReady, setStageReady] = useState(false);
   const [booted, setBooted] = useState(false);
   const [pulseSignal, setPulseSignal] = useState(0);
-  const [scrollState, setScrollState] = useState({ progress: 0, stretch: 1 });
   const mainRef = useRef<HTMLElement>(null);
+  const scrollListenersRef = useRef<Set<ScrollTelemetryCallback>>(new Set());
 
   useEffect(() => {
     if (!booted) return;
@@ -71,12 +71,15 @@ export function App() {
     setBooted(true);
   }, []);
 
+  const subscribeScrollTelemetry = useCallback((cb: ScrollTelemetryCallback) => {
+    scrollListenersRef.current.add(cb);
+    return () => {
+      scrollListenersRef.current.delete(cb);
+    };
+  }, []);
+
   const handleScrollTelemetry = useCallback((progress: number, stretch: number) => {
-    setScrollState((prev) =>
-      Math.abs(prev.progress - progress) > 0.008 || Math.abs(prev.stretch - stretch) > 0.02
-        ? { progress, stretch }
-        : prev
-    );
+    scrollListenersRef.current.forEach((cb) => cb(progress, stretch));
   }, []);
 
   return (
@@ -96,8 +99,7 @@ export function App() {
       <main ref={mainRef} className="relative z-10">
         <HeroSection
           onPulse={handlePulse}
-          scrollProgress={scrollState.progress}
-          tidalStretch={scrollState.stretch}
+          subscribeScrollTelemetry={subscribeScrollTelemetry}
         />
       </main>
 

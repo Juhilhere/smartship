@@ -1,24 +1,28 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ArrowRight, Check } from 'lucide-react';
 import { soundEngine } from '../audio/soundEngine';
 import { MagneticButton } from './MagneticButton';
 
+export type ScrollTelemetryCallback = (progress: number, tidalStretch: number) => void;
+
 interface HeroSectionProps {
   onPulse: () => void;
-  scrollProgress: number;
-  tidalStretch: number;
+  subscribeScrollTelemetry: (cb: ScrollTelemetryCallback) => () => void;
 }
 
 const STORAGE_KEY = 'smartship_release_notify_v1';
 
 export const HeroSection: React.FC<HeroSectionProps> = ({
   onPulse,
-  scrollProgress,
-  tidalStretch,
+  subscribeScrollTelemetry,
 }) => {
   const [email, setEmail] = useState('');
   const [savedEmail, setSavedEmail] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const backdropRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const statusRef = useRef<HTMLSpanElement>(null);
 
   useEffect(() => {
     try {
@@ -28,6 +32,36 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
       // Ignore storage limits
     }
   }, []);
+
+  useEffect(() => {
+    let lastStatus = '';
+    return subscribeScrollTelemetry((scrollProgress, tidalStretch) => {
+      const fadeProgress = Math.min(scrollProgress / 0.26, 1);
+      const heroOpacity = Math.max(0, 1 - fadeProgress * 1.15);
+      const liftPx = -fadeProgress * 36;
+
+      if (backdropRef.current) {
+        backdropRef.current.style.opacity = heroOpacity.toFixed(3);
+      }
+      if (contentRef.current) {
+        contentRef.current.style.opacity = heroOpacity.toFixed(3);
+        contentRef.current.style.pointerEvents = heroOpacity < 0.15 ? 'none' : 'auto';
+        contentRef.current.style.transform = `translate3d(0, ${liftPx.toFixed(1)}px, 0)`;
+      }
+      if (statusRef.current) {
+        const nextStatus =
+          scrollProgress < 0.08
+            ? 'Scroll to revolve in orbit · Move pointer across disk fluid'
+            : scrollProgress < 0.85
+            ? `POV Geodesic Inspiral · Tidal Gradient ${tidalStretch.toFixed(2)}×`
+            : 'Inner Orbital Equilibrium';
+        if (nextStatus !== lastStatus) {
+          lastStatus = nextStatus;
+          statusRef.current.textContent = nextStatus;
+        }
+      }
+    });
+  }, [subscribeScrollTelemetry]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -60,30 +94,27 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
     setError(null);
   };
 
-  // Smooth opacity + subtle vertical lift as POV camera accelerates inward past first 28% scroll
-  const fadeProgress = Math.min(scrollProgress / 0.26, 1);
-  const heroOpacity = Math.max(0, 1 - fadeProgress * 1.15);
-  const liftPx = -fadeProgress * 36;
-
   return (
     <section className="relative h-[300vh]">
       {/* Sticky full-viewport POV window gliding around the Kerr black hole horizon */}
       <div className="sticky top-0 flex h-screen flex-col justify-between px-4 pt-28 pb-8 sm:px-8 lg:px-12">
         <div
+          ref={backdropRef}
           className="pointer-events-none absolute inset-0 z-0 transition-opacity duration-300"
           style={{
-            opacity: heroOpacity,
+            opacity: 1,
             background:
               'radial-gradient(ellipse 58% 76% at 16% 52%, rgba(2,3,6,0.92) 0%, rgba(2,3,6,0.62) 44%, rgba(2,3,6,0) 82%)',
           }}
         />
 
         <div
+          ref={contentRef}
           className="my-auto mx-auto w-full max-w-7xl"
           style={{
-            opacity: heroOpacity,
-            pointerEvents: heroOpacity < 0.15 ? 'none' : 'auto',
-            transform: `translate3d(0, ${liftPx.toFixed(1)}px, 0)`,
+            opacity: 1,
+            pointerEvents: 'auto',
+            transform: 'translate3d(0, 0px, 0)',
           }}
         >
           <div className="relative z-10 max-w-xl rounded-3xl border border-[#E2E8F0]/14 bg-[#030407]/75 p-6 backdrop-blur-md sm:border-0 sm:bg-transparent sm:p-0 sm:backdrop-blur-none">
@@ -164,15 +195,9 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
           </div>
         </div>
 
-        {/* Minimal POV Descent Indicator along bottom edge of sticky window (no formulas!) */}
+        {/* Minimal POV Descent Indicator along bottom edge of sticky window */}
         <div className="relative z-10 mx-auto flex w-full max-w-7xl items-center justify-between font-mono text-[10px] tracking-[0.2em] text-[#94A3B8] uppercase">
-          <span>
-            {scrollProgress < 0.08
-              ? 'Scroll to revolve in orbit · Move pointer across disk fluid'
-              : scrollProgress < 0.85
-              ? `POV Geodesic Inspiral · Tidal Gradient ${tidalStretch.toFixed(2)}×`
-              : 'Inner Orbital Equilibrium'}
-          </span>
+          <span ref={statusRef}>Scroll to revolve in orbit · Move pointer across disk fluid</span>
           <span className="hidden sm:inline text-[#CBD5E1]">SMARTSHIP.LIVE</span>
         </div>
       </div>

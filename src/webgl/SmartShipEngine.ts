@@ -27,7 +27,9 @@ function clampBeta(v: number): number {
   return clamp(v, 0.02, 0.65);
 }
 
-const MAX_RENDER_PIXELS = 460_000;
+const MAX_RENDER_PIXELS = 360_000;
+const ACTIVE_FRAME_MS = 20.5; // ~48 FPS during scroll/pointer/pulse
+const IDLE_FRAME_MS = 41.0; // ~24 FPS when resting to save battery & GPU
 
 /**
  * Lightweight native WebGL2 Kerr-Schwarzschild & PINN-Navier-Stokes Engine:
@@ -50,7 +52,7 @@ export class SmartShipEngine {
   private readonly noiseTex: WebGLTexture;
   private readonly fallbackTex: WebGLTexture;
 
-  private readonly mapSize = 64;
+  private readonly mapSize = 48;
   private readonly mapExtent = 6.5;
   private readonly particleFloatAccum: Float32Array;
   private readonly particleMapData: Uint8Array;
@@ -70,7 +72,7 @@ export class SmartShipEngine {
   private readonly spinAxisY: number;
   private readonly spinAxisZ: number;
 
-  private readonly particleCount = 600;
+  private readonly particleCount = 400;
   private readonly simPos: Float32Array;
   private readonly simVel: Float32Array;
   private readonly pinnScratch = new Float64Array(2);
@@ -118,6 +120,7 @@ export class SmartShipEngine {
 
   private rafId = 0;
   private lastFrameTime = performance.now();
+  private lastInteractionTime = performance.now();
   private elapsed = 0;
   private firstFrameNotified = false;
   private disposed = false;
@@ -271,6 +274,7 @@ export class SmartShipEngine {
 
   public triggerPulse(): void {
     this.pulse = 1.0;
+    this.lastInteractionTime = performance.now();
     const aspect = this.viewWidth / Math.max(this.viewHeight, 1);
     for (let k = 0; k < 4; k++) {
       const a = (k / 4) * Math.PI * 2 + this.elapsed;
@@ -312,6 +316,7 @@ export class SmartShipEngine {
   }
 
   private handleScroll = (): void => {
+    this.lastInteractionTime = performance.now();
     const maxScroll = Math.max(document.documentElement.scrollHeight - window.innerHeight, 1);
     this.scrollTarget = clamp(window.scrollY / maxScroll, 0, 1);
   };
@@ -329,6 +334,7 @@ export class SmartShipEngine {
   };
 
   private handlePointerMove = (e: PointerEvent): void => {
+    this.lastInteractionTime = performance.now();
     const w = this.viewWidth;
     const h = this.viewHeight;
     const ndcX = (e.clientX / w) * 2 - 1;
@@ -433,6 +439,7 @@ export class SmartShipEngine {
       return;
     }
     this.isDragging = true;
+    this.lastInteractionTime = performance.now();
     this.dragLastX = e.clientX;
     this.dragLastY = e.clientY;
   };
@@ -479,8 +486,8 @@ export class SmartShipEngine {
       const status = gl2.clientWaitSync(this.pendingFence, 0, 0);
       if (status === gl2.TIMEOUT_EXPIRED) {
         this.gpuBusyCount++;
-        if (this.gpuBusyCount >= 2 && this.adaptiveScale > 0.65) {
-          this.adaptiveScale = Math.max(0.65, this.adaptiveScale - 0.08);
+        if (this.gpuBusyCount >= 2 && this.adaptiveScale > 0.55) {
+          this.adaptiveScale = Math.max(0.55, this.adaptiveScale - 0.08);
           this.updateCanvasSize();
         }
         return;
@@ -490,17 +497,23 @@ export class SmartShipEngine {
       this.gpuBusyCount = 0;
 
       const gpuElapsed = performance.now() - this.gpuSubmitTime;
-      if (gpuElapsed > 24 && this.adaptiveScale > 0.65) {
-        this.adaptiveScale = Math.max(0.65, this.adaptiveScale - 0.05);
+      if (gpuElapsed > 20 && this.adaptiveScale > 0.55) {
+        this.adaptiveScale = Math.max(0.55, this.adaptiveScale - 0.05);
         this.updateCanvasSize();
-      } else if (gpuElapsed < 12 && this.adaptiveScale < 1.0) {
+      } else if (gpuElapsed < 10 && this.adaptiveScale < 1.0) {
         this.adaptiveScale = Math.min(1.0, this.adaptiveScale + 0.03);
         this.updateCanvasSize();
       }
     }
 
     const now = performance.now();
-    const dt = Math.min((now - this.lastFrameTime) / 1000, 0.035);
+    const isInteractive = now - this.lastInteractionTime < 1200 || this.pulse > 0.01;
+    const minFrameMs = isInteractive ? ACTIVE_FRAME_MS : IDLE_FRAME_MS;
+    if (this.firstFrameNotified && now - this.lastFrameTime < minFrameMs) {
+      return;
+    }
+
+    const dt = Math.min((now - this.lastFrameTime) / 1000, 0.055);
     this.lastFrameTime = now;
     this.elapsed += dt;
 
@@ -558,7 +571,7 @@ export class SmartShipEngine {
     this.focalLen = 1 / Math.tan((this.fovDeg * Math.PI) / 360);
 
     // 3. Step N-body Kerr-Schwarzschild + PINN particles into uParticleMap
-    this.stepAndBakeParticles(dt);
+    this.stepAndBakeParticles(Math.min(dt, 0.028));
 
     // 4. Render curved spacetime raymarcher directly to screen
     const gl = this.gl;
@@ -775,7 +788,7 @@ export class SmartShipEngine {
       const pIdx = t * 4;
       const dens = this.particleFloatAccum[fIdx];
       const kin = dens > 0.001 ? this.particleFloatAccum[fIdx + 1] / dens : 0;
-      this.particleMapData[pIdx] = Math.min(255, Math.round(dens * 65));
+      this.particleMapData[pIdx] = Math.min(255, Math.round(dens * 55));
       this.particleMapData[pIdx + 1] = Math.min(255, Math.round(kin * 255));
     }
     updateDataTexture2D(this.gl, this.particleMapTex, N, N, this.particleMapData);

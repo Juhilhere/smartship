@@ -143,13 +143,13 @@ void main() {
   float h2 = dot(angMom, angMom);
   vec3 photonTint = vec3(1.0, 0.94, 0.89);
 
-  for (int i = 0; i < 72; i++) {
+  for (int i = 0; i < 56; i++) {
     float r = length(pos);
     if (r < rHorizon * 1.01) {
       captured = true;
       break;
     }
-    if ((r > 24.0 && dot(pos, dir) > 0.0) || transmittance < 0.025) {
+    if ((r > 11.2 && dot(pos, dir) > 0.0) || transmittance < 0.025) {
       break;
     }
 
@@ -157,16 +157,17 @@ void main() {
     float absDiskY = abs(dPos.y);
     float diskR = length(dPos.xz);
 
-    float stepBase = clamp(r * 0.098, 0.032, 0.60);
+    float stepBase = clamp(r * 0.115, 0.036, 0.68);
     float diskYNorm = absDiskY / 0.42;
     float diskZone = exp(-diskYNorm * diskYNorm) * (1.0 - smoothstep(rOuter * 0.85, rOuter * 1.32, diskR));
-    float diskStep = clamp(absDiskY * 0.22 + 0.025, 0.025, stepBase);
+    float diskStep = clamp(absDiskY * 0.24 + 0.028, 0.028, stepBase);
     float dt = mix(stepBase, diskStep, diskZone);
 
-    vec3 a0 = geodesicAccel(pos, dir, rs, h2, rHorizon, spinAxis, uKerrSpin);
-    vec3 nextPos = pos + dir * dt + 0.5 * a0 * dt * dt;
-    vec3 a1 = geodesicAccel(nextPos, dir, rs, h2, rHorizon, spinAxis, uKerrSpin);
-    vec3 nextDir = normalize(dir + 0.5 * (a0 + a1) * dt);
+    // 2nd-order Symplectic Midpoint Leapfrog (1 geodesicAccel evaluation per step)
+    vec3 midPos = pos + dir * (0.5 * dt);
+    vec3 accel = geodesicAccel(midPos, dir, rs, h2, rHorizon, spinAxis, uKerrSpin);
+    vec3 nextDir = normalize(dir + accel * dt);
+    vec3 nextPos = midPos + nextDir * (0.5 * dt);
 
     // Photon sphere emission at r_ph = 1.5 * r_s
     float phNorm = (r - 1.50 * rs) / (0.105 * rs);
@@ -179,7 +180,6 @@ void main() {
     float rRel = max(diskR / rInner, 1.0);
     float flareH = 0.048 * (0.88 + 0.12 * rRel * sqrt(sqrt(rRel)));
     if (absDiskY < flareH * 3.4 && diskR > rInner * 0.92 && diskR < rOuter) {
-      vec3 midPos = 0.5 * (pos + nextPos);
       vec3 dSample = diskWorldToLocal * midPos;
       float rDisk = length(dSample.xz);
       vec2 dNorm = dSample.xz / max(rDisk, 0.001);

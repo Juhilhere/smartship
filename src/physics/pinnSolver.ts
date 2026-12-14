@@ -20,9 +20,9 @@ export interface PINNTrainingMetrics {
 
 export class AccretionPINNSolver {
   private readonly inputDim = 5; // [rNorm, cos(phi), sin(phi), cos(2*phi), sin(2*phi)]
-  private readonly hiddenDim = 14;
+  private readonly hiddenDim = 8;
 
-  // Two-hidden-layer tanh MLP: 5 -> 14 -> 14 -> 1
+  // Two-hidden-layer tanh MLP: 5 -> 8 -> 8 -> 1
   private w1: Float64Array;
   private b1: Float64Array;
   private w2: Float64Array;
@@ -51,7 +51,7 @@ export class AccretionPINNSolver {
   private readonly rMin: number;
   private readonly rMax: number;
   private readonly gm: number;
-  private readonly gridSize = 64;
+  private readonly gridSize = 48;
   private readonly gridExtent = 6.5;
   private readonly fieldGrid: Float64Array;
   public readonly metrics: PINNTrainingMetrics;
@@ -81,7 +81,7 @@ export class AccretionPINNSolver {
     this.inp = new Float64Array(this.inputDim);
 
     this.initXavierWeights();
-    this.metrics = this.trainCollocation(8, 4);
+    this.metrics = this.trainCollocation(6, 3);
     this.fieldGrid = new Float64Array(this.gridSize * this.gridSize * 4);
     this.populateFieldGrid();
   }
@@ -286,7 +286,7 @@ export class AccretionPINNSolver {
       const invOneMinusB2 = 1 / (1 - Math.pow(beta2, epochNum));
 
       const w3Stride = (ep * 5) % this.w3.length;
-      for (let k = 0; k < 6; k++) {
+      for (let k = 0; k < 4; k++) {
         const i = (w3Stride + k * 2) % this.w3.length;
         const orig = this.w3[i];
         this.w3[i] = orig + delta;
@@ -323,7 +323,7 @@ export class AccretionPINNSolver {
 
       // Sparse collocation stride over layer-2 weights to refine spatial MRI curl structure
       const strideStart = (ep * 17) % this.w2.length;
-      for (let k = 0; k < 3; k++) {
+      for (let k = 0; k < 2; k++) {
         const idx = (strideStart + k * 7) % this.w2.length;
         const orig = this.w2[idx];
         this.w2[idx] = orig + delta;
